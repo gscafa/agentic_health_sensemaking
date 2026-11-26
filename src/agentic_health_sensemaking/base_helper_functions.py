@@ -136,6 +136,7 @@ def get_ema_surveys(
     return list(collection.find(query, projection).sort("day", ASCENDING))
 
 
+
 def get_historical_weather(
     start_date: str,
     end_date: str,
@@ -203,6 +204,9 @@ def get_historical_weather(
     except requests.exceptions.RequestException as e:
         print(f"[get_historical_weather] Open-Meteo error: {e}")
         return []
+
+
+
 
 
 # Explicit mapping of exposed tools for PydanticAI agent registration and lookup

@@ -1,6 +1,6 @@
 from dotenv import load_dotenv
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Literal
 from pydantic_ai import Agent, RunContext, NativeOutput, ModelSettings
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.providers.ollama import OllamaProvider
@@ -15,6 +15,7 @@ from agentic_health_sensemaking.base_helper_functions import (
     get_hourly_slice,
     get_ema_surveys,
     get_historical_weather,
+    BASE_TOOLS
 )
 
 root_dir = Path(".").resolve()
@@ -29,18 +30,25 @@ models = {
 }
 
 
-ollama_provider = OllamaProvider(
+local_provider = OllamaProvider(
 base_url="http://localhost:11434/v1"
 )
 
+
+
 model = OllamaModel(
 model_name=models.get('gemma4_e4b'),
-provider=ollama_provider,
+provider=local_provider,
 settings=ModelSettings(temperature=0.2)
     )
 
 
-_data_dictionary = """### AVAILABLE DATA DICTIONARY & RETRIEVAL SURFACES
+
+
+MAX_ITERATIONS = 3
+
+
+DATA_DICTIONARY = """### AVAILABLE DATA DICTIONARY & RETRIEVAL SURFACES
 
 1. COLLECTION: daily_data (Helper: get_daily_summary(uid, start_date, end_date, fields=[...]))
    - Granularity: 1 record per day ('YYYY-MM-DD').
@@ -82,22 +90,25 @@ STRICT RULES:
 
 
 _planner_system_prompt = (
-    """You are a health sensemaking planner. Output ONLY valid JSON matching the PlanModel schema. Do NOT output markdown, headings, or prose.
+    """You are a health sensemaking planner. Output ONLY valid JSON matching the PlanOutput schema. Do NOT output markdown, headings, or prose.
 
-"""
-    + _data_dictionary
-    + """
+
 
 TASK:
-1. Extract the target `uid` and date range from the user query.
-2. Populate `retrieval_functions` with the exact helper function names and their keyword arguments inside `params` (including minimal `fields` lists when supported).
-3. Set `triangulation_instructions`:
-   - Set to `null` for simple factual lookups (e.g., retrieving a single day's steps, sleep, or survey score) where the raw fetched records directly answer the question.
+1. Extract the target 'uid' and date range from the user query.
+2. Populate 'retrieval_functions' with the exact helper function names and their keyword arguments inside 'params' (including minimal 'fields' lists when supported).
+3. Set 'query_type':
+    - Set to 'lookup' when the query is mainly related to data lookup and no further calculations are needed (e.g. "How many steps did user take on 2018-12-24")
+    - Set to 'aggregate' when data aggregation calculations are needed like sums, counts, averages, min/max over a period (e.g. "How many steps did user take in November 2018?")
+    - Set to 'diagnostic' when the query implies exploratory or causal "why" queries, anomalies, multi-source correlation (e.g. "User was often tired during June 2018, why?")
+4. Set 'triangulation_instructions':
+   - Set to 'null' for simple factual lookups (e.g., retrieving a single day's steps, sleep, or survey score) where the raw fetched records directly answer the question.
    - Populate with concise Python calculation instructions ONLY when the query requires averages, totals, percentages, anomaly detection, or cross-dataset correlations.
 
 EXAMPLE OUTPUT:
 {
   "uid": "8391d8b451084771d0affcc26e34d773",
+  "query_type": "lookup",
   "retrieval_functions": [
     {
       "name": "get_daily_summary",
@@ -124,27 +135,25 @@ EXAMPLE OUTPUT:
 _coding_agent_prompt = """You are a deterministic Python data analysis agent. Call `execute_python_code(code=...)` with a script fulfilling `Triangulation Instructions`.
 
 ### INPUT & SCHEMA
-- Load `/workspace/input_data.json`: a list of `{"source": "<name>", "records": [...]}` blocks.
-- Match `block["source"]` to `Available Sources & Schemas` in your context. Use ONLY listed column keys; handle empty `records` gracefully.
+- Load `/workspace/input_data.json`: a list of `{"source": "<name>", "records": [...]}` blocks (no other top-level keys exist in each block).
+- Inspect actual DataFrame columns after loading; if a requested metric is missing or empty, record it in `"missing_fields"` and skip it gracefully.
 - NEVER hardcode mock data, write code comments, or use `try/except` blocks (let errors fail loudly).
 
 ### PROCESSING & TRIANGULATION
 - Build `pandas.DataFrame`s and coerce numeric columns with `pd.to_numeric(..., errors="coerce")`.
-- **Unmerged Baselines First**: Before merging, compute `count`, `mean`, `min`, `max` (with dates/keys), and `std` for every analyzed metric on its original DataFrame.
+- **Unmerged Baselines First**: Before merging, compute `count`, `mean`, `min`, `max` (with dates/keys), and `std` for every numeric metric on its original DataFrame.
 - **Safe Merging & Filtering**: Normalize temporal keys, then merge using `how="left"` anchored on the densest source (never `how="inner"`). NEVER call `merged_df.dropna()` across mixed sources; drop `NaN`s pairwise per calculation (`df[[a, b]].dropna()`).
-- **Valid Correlations & Thresholds**: Compute correlations only when paired valid rows >= 5 and both `std() > 0` (otherwise record `None` with a reason). Define anomalies using sample-relative stats (`mean ± std` or quantiles), never hardcoded domain cutoffs.
+- **Valid Correlations & Multi-Metric Anomalies**: Compute correlations only when paired valid rows >= 5 and both `std() > 0` (otherwise record `None` with a reason). Flag sample-relative anomalies (`mean ± std`) with dates for **every** analyzed numeric metric—not just the target symptom. When an event/survey column is sparse (< 5 rows), also summarize dense metrics over the 1–3 days immediately preceding each event date.
 
 ### OUTPUT
 - Replace `NaN`/`inf` with `None` and end with a single `print(json.dumps(result_dict, default=str))`. No other prints.
 - After `execute_python_code` succeeds, reply strictly with: `COMPUTATION_COMPLETE`."""
 
-_sensemaking_agent_prompt = """You are a sensemaking expert. Your role is to analyze a collection of health and behavioural data from a user. 
-                Use that data to reason and find an answer to the user query. Interpret the data based on the request. Be concise. State only useful facts.
-                Set 'is_complete' as False if you think that the current data retrieval and analysis are enough and not improvable.
-                Set 'is_complete' as True if 
-                    - you think the data is sufficient to answer the user query 
-                    - you think the data is not sufficient but there is more data to fetch that could improve the analysis
-                """
+
+_sensemaking_agent_prompt = """You are a sensemaking expert. Analyze the user's health and behavioral data to answer the user query concisely using exact numbers and dates.
+Set 'is_complete' to True ONLY if the current data and analysis are sufficient to answer the user query (or no further retrievable data could improve it).
+Set 'is_complete' to False if critical data is missing or an analysis step failed and another retrieval/coding iteration could improve the answer. When False, explicitly state in 'sensemaking' WHAT additional data, date range, or calculation is needed next."""
+
 class RetrievalFunction(BaseModel):
     name: str = Field(description="Exact helper function name from the Data Dictionary")
     params: Dict[str, Any] = Field(
@@ -155,33 +164,56 @@ class RetrievalFunction(BaseModel):
 class SensemakingDeps(BaseModel):
     uid: str = ""
     user_query: str = Field(description="The user request")
+    query_type: Literal["lookup", "aggregate", "diagnostic"] = Field(default="lookup", description="Execution mode")
+    data_dictionary: str = Field(default="", repr=False)
     triangulation_instructions: Optional[str] = None
     iteration: int = 0
     collected_data: List[Dict[str, Any]] = Field(default_factory=list)
     computed_data: List[Dict[str, Any]] = Field(default_factory=list)
     understanding: str = ""
-    is_complete: bool = Field(
-        default=False,
-        description="Whether the current sensemaking successfully satisfies the user query",
-    )
+    is_complete: bool = Field(default=False, description="Whether the current sensemaking successfully satisfies the user query",)
 
 
-class PlanModel(BaseModel):
+class PlanOutput(BaseModel):
     uid: str = Field(description="The target user")
-    retrieval_functions: List[RetrievalFunction] = Field(
-        default_factory=list,
-        description="The list of filled python data retrieval functions that will be executed",
-    )
-    triangulation_instructions: Optional[str] = Field(
-        default=None,
-        description="Python calculation/correlation instructions, or null if raw fetched records directly answer the query",
-    )
+    retrieval_functions: List[RetrievalFunction] = Field(default_factory=list, description="The list of filled python data retrieval functions that will be executed",)
+    query_type: str = Field(description="")
+    triangulation_instructions: Optional[str] = Field(default=None, description="Python calculation/correlation instructions, or null if raw fetched records directly answer the query",)
 
-class SensemakingIteration(BaseModel):
+
+class SensemakingOutput(BaseModel):
     sensemaking: str = Field(description="The data interpretation")
     is_complete: bool = Field(description="Wether the current sensemaking successfully satisfies the user query")
 
 
+
+def execute_retrieval(collected_data: List[Dict[str, Any]], functions: List[RetrievalFunction]):
+    records: List[RetrievalFunction] = []
+    for function in functions:
+        ordered_params = dict(function.params)
+        if isinstance(ordered_params.get("fields"), list):
+            ordered_params["fields"] = sorted(ordered_params["fields"])
+
+        already_executed = any(
+            block["source"] == function.name and block.get("params") == ordered_params
+            for block in collected_data
+        )
+
+        if already_executed:
+            continue
+
+        exec_function = BASE_TOOLS[function.name]
+        
+        record = {
+            "source": function.name,
+            "params": ordered_params,
+            "date_range": str(function.params.get("start_date")) + "/" + str(function.params.get("end_date")),
+            "records": exec_function(**ordered_params)
+        }
+
+        records.append(record)
+        
+    return records
 
 def run_docker_sandbox(code: str, data: list) -> str:
     #print(f"CODE:\n {code}")
@@ -202,23 +234,75 @@ def run_docker_sandbox(code: str, data: list) -> str:
         return output.decode("utf-8")
 
 
+import pandas as pd
+
+
+def compress_collected_data(payload: list[dict]) -> str:
+    sections = []
+
+    for block in payload:
+        params = block.get("params", {})
+        uid = params.get("uid", "")
+        source = block.get("source", "")
+        date_range = block.get("date_range", "")
+
+        # Flatten the records list inside each block
+        df = pd.json_normalize(block.get("records", []))
+        if df.empty:
+            continue
+
+        # Drop uid from rows since it's identical across the block
+        df = df.drop(columns=["uid"], errors="ignore")
+
+
+        # Convert float steps (615.0) to clean integers (615) and 0 -> empty
+        if "step" in df.columns:
+            df["step"] = df["step"].round().astype("Int64").replace(0, pd.NA)
+
+        header = f"# {source} | uid={uid} | range={date_range} (0=empty)"
+        csv_body = df.to_csv(index=False, lineterminator="\n").strip()
+        sections.append(f"{header}\n{csv_body}")
+    
+    return "\n\n".join(sections)
+
+
 
 
 def load_agents():
 
 
-
-    
     planner_agent = Agent(
         model=model,
         system_prompt=_planner_system_prompt,
-        output_type=NativeOutput(PlanModel),
+        deps_type=SensemakingDeps,
+        output_type=NativeOutput(PlanOutput),
         retries=3
     )
 
+    @planner_agent.system_prompt
+    def inject_planner_context(ctx: RunContext[SensemakingDeps]) -> str:
+        
+        if ctx.deps.iteration == 0:
+            return f"Data dictionary: {ctx.deps.data_dictionary}"
 
+        data_summary = [
+            {
+                "source": record["source"],
+                "params": record.get("params", {}),
+                "num_rows": len(record["records"])
+            }
+            for record in ctx.deps.collected_data
+        ] 
 
-
+        return (
+            f"Iteration Number: {ctx.deps.iteration}\n"
+            f"Data Dictionary: {ctx.deps.data_dictionary}"
+            f"Previous Understanding: {ctx.deps.understanding}\n"
+            f"Data already collected: {data_summary}\n"
+            f"Fetch missing fields, a wider or narrower data range or different collections. Do not use repeat calls with same source and params."
+            )
+    
+    
 
 
     
@@ -250,6 +334,7 @@ def load_agents():
         return (
             f"Target UID: {ctx.deps.uid}\n"
             f"Staged Data Profile in /workspace/input_data.json:\n{json.dumps(data_profile, default=str)}\n"
+            f"Query Type: {ctx.deps.query_type}"
             f"Triangulation Instructions:\n{ctx.deps.triangulation_instructions}"
         )
 
@@ -276,28 +361,55 @@ def load_agents():
 
 
 
-
-
-
-
-
     sensemaking_agent = Agent(
         model=model,
         system_prompt=_sensemaking_agent_prompt,
         deps_type=SensemakingDeps,
-        output_type=SensemakingIteration,
+        output_type=SensemakingOutput,
         retries=3
     )
 
     @sensemaking_agent.system_prompt
     def inject_sensemaking_context(ctx:RunContext[SensemakingDeps]) -> str:
-        return (
-            f"Target uid: {ctx.deps.uid}\n"
-            f"User Query: {ctx.deps.user_query}"
-            f"Triangulation Instructions: {ctx.deps.triangulation_instructions}"
-            f"Collected Data: {ctx.deps.collected_data}"
-            f"Computed Data: {ctx.deps.computed_data}"
-        )
+
+        context = (f"Target uid: {ctx.deps.uid}\n"
+                    f"User Query: {ctx.deps.user_query}"
+                    f"Data Dictionary: {ctx.deps.data_dictionary}")
+        
+        match ctx.deps.query_type:
+            case "lookup":
+                context += f"Collected Data: {compress_collected_data(ctx.deps.collected_data)}"
+
+            case "aggregate":
+                data_summary = [
+                            {
+                                "source": record["source"],
+                                "params": record.get("params", {}),
+                                "num_rows": len(record["records"])
+                            }
+                            for record in ctx.deps.collected_data
+                            ]
+                context += (
+                    f"Triangulation Instructions: {ctx.deps.triangulation_instructions}"
+                    f"Collected Data Summary: {data_summary}"
+                    f"Computed Data: {ctx.deps.computed_data}"
+                )
+
+            case "diagnostic":
+                data_summary = [
+                            {
+                                "source": record["source"],
+                                "params": record.get("params", {}),
+                                "num_rows": len(record["records"])
+                            }
+                            for record in ctx.deps.collected_data
+                            ]
+                context += (
+                    f"Triangulation Instructions: {ctx.deps.triangulation_instructions}"
+                    f"Collected Data Summary: {data_summary}"
+                    f"Computed Data: {ctx.deps.computed_data}")
+
+        return context
 
     
 
