@@ -23,10 +23,12 @@ def _get_db():
 
 
 def _build_projection(
-    fields: Optional[List[str]] = None, extra_keys: Optional[List[str]] = None
+    fields: Optional[List[str] | str] = None, extra_keys: Optional[List[str]] = None
 ) -> Dict[str, int]:
     """Constructs a MongoDB projection dictionary, excluding '_id' and enforcing temporal keys."""
     projection: Dict[str, int] = {"_id": 0}
+    if isinstance(fields, str):
+        fields = [f.strip() for f in fields.split(",") if f.strip()]
     if fields:
         mandatory = ["uid", "day"] + (extra_keys or [])
         for key in mandatory:
@@ -55,9 +57,9 @@ def get_daily_summary(
             - Semantic Locations (duration in seconds): 'loc_home_dur', 'loc_study_dur', 'loc_workout_dur',
               'loc_food_dur', 'loc_leisure_dur', 'loc_self_dorm_dur', 'loc_other_dorm_dur',
               'loc_social_dur', 'loc_health_dur', 'loc_worship_dur'
-            - Screen / Conversations: 'unlock_duration', 'unlock_num', 'audio_convo_duration'
+            - Screen / Conversations: 'unlock_duration', 'unlock_num', 'audio_convo_duration', 'other_playing_duration'
             - Phone Calls: 'call_in_duration', 'call_in_num', 'call_out_duration', 'call_out_num', 'call_miss_num'
-            - Sleep: 'sleep_dur'
+            - Sleep: 'sleep_duration'
 
     Returns:
         List of daily records sorted chronologically.

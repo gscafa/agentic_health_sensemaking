@@ -5,18 +5,13 @@ from pydantic_ai import Agent, RunContext, NativeOutput, ModelSettings
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.exceptions import ModelRetry
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+import pandas as pd
 import json
 import docker
 import tempfile
 
-from agentic_health_sensemaking.base_helper_functions import (
-    get_daily_summary,
-    get_hourly_slice,
-    get_ema_surveys,
-    get_historical_weather,
-    BASE_TOOLS
-)
+from agentic_health_sensemaking.base_helper_functions import BASE_TOOLS
 
 root_dir = Path(".").resolve()
 load_dotenv(dotenv_path=root_dir / ".env")
@@ -26,7 +21,8 @@ docker_sandbox = docker.from_env()
 models = {
 "gemma4_e4b": "s1gnature/gemma4-mtp:e4b-q4_k_m",
 "gemma4_e2b": "s1gnature/gemma4-mtp:e2b-q4_k_m",
-"minicpm5_2b": "openbmb/minicpm5-2b:latest"
+"minicpm5_2b": "openbmb/minicpm5-2b:latest",
+"gemma4_12b": "gemma4-12b-mtp-8k:latest"
 }
 
 
@@ -37,9 +33,9 @@ base_url="http://localhost:11434/v1"
 
 
 model = OllamaModel(
-model_name=models.get('gemma4_e4b'),
+model_name=models.get('gemma4_e2b'),
 provider=local_provider,
-settings=ModelSettings(temperature=0.2)
+settings=ModelSettings(temperature=0.2, extra_body={"reasoning_effort": "none"})
     )
 
 
@@ -48,7 +44,7 @@ settings=ModelSettings(temperature=0.2)
 MAX_ITERATIONS = 3
 
 
-DATA_DICTIONARY = """### AVAILABLE DATA DICTIONARY & RETRIEVAL SURFACES
+COLLEGE_EXPERIENCE_DATA_DICTIONARY = """### AVAILABLE DATA DICTIONARY & RETRIEVAL SURFACES
 
 1. COLLECTION: daily_data (Helper: get_daily_summary(uid, start_date, end_date, fields=[...]))
    - Granularity: 1 record per day ('YYYY-MM-DD').
@@ -87,6 +83,57 @@ STRICT RULES:
 - Always instruct the coding agent to pass minimal 'fields=[...]' lists matching the query intent.
 - Note: Continuous heart rate and raw GPS coordinates are NOT available in this dataset."""
 
+LIFESNAPS_DATA_DICTIONARY = """### AVAILABLE DATA DICTIONARY & RETRIEVAL SURFACES (LIFESNAPS)
+
+1. COLLECTION: daily_data (Helper: get_daily_summary(uid, start_date, end_date, fields=[...]))
+   - Granularity: 1 record per day ('YYYY-MM-DD').
+   - Keys: 'uid', 'day'.
+   - Activity, Steps & Mobility:
+     'steps', 'distance' (meters), 'calories', 'activityType' (e.g. ['Walk']),
+     'lightly_active_minutes', 'moderately_active_minutes', 'very_active_minutes', 'sedentary_minutes',
+     'step_goal', 'min_goal', 'max_goal', 'step_goal_label', 'badgeType', 'mindfulness_session' (bool)
+   - Heart Rate, HRV & Cardio:
+     'bpm' (daily mean HR), 'resting_hr', 'nremhr' (NREM sleep HR), 'rmssd' (HRV in ms),
+     'filteredDemographicVO2Max', 'minutes_below_default_zone_1', 'minutes_in_default_zone_1',
+     'minutes_in_default_zone_2', 'minutes_in_default_zone_3'
+   - Sleep:
+     'sleep_duration' (milliseconds), 'minutesToFallAsleep', 'minutesAsleep', 'minutesAwake',
+     'minutesAfterWakeup', 'sleep_efficiency', 'sleep_deep_ratio', 'sleep_wake_ratio',
+     'sleep_light_ratio', 'sleep_rem_ratio'
+   - Physiology, Stress & Readiness:
+     'nightly_temperature' (°C), 'daily_temperature_variation' (°C delta), 'spo2' (%),
+     'full_sleep_breathing_rate', 'scl_avg' (skin conductance level),
+     'stress_score', 'sleep_points_percentage', 'exertion_points_percentage',
+     'responsiveness_points_percentage'
+   - Demographics (user attributes repeated daily):
+     'age' ('<30', '>=30'), 'gender' ('MALE', 'FEMALE'), 'bmi'
+
+2. COLLECTION: hourly_data (Helper: get_hourly_slice(uid, start_date, end_date, start_hour, end_hour, fields=[...]))
+   - Granularity: up to 24 records per day ('hour': 0..23).
+   - Keys: 'uid', 'day', 'hour'.
+   - Available fields:
+     'steps', 'distance' (meters), 'calories', 'activityType', 'badgeType',
+     'bpm' (mean HR), 'temperature' (skin temp variation), 'scl_avg' (skin conductance level),
+     'mindfulness_session' (bool), 'minutes_below_default_zone_1', 'minutes_in_default_zone_1',
+     'minutes_in_default_zone_2', 'minutes_in_default_zone_3',
+     'step_goal', 'min_goal', 'max_goal', 'step_goal_label', 'age', 'gender', 'bmi'
+
+3. COLLECTION: ema_data (Helper: get_ema_surveys(uid, start_date, end_date, fields=[...]))
+   - Granularity: Event-driven sparse SEMA self-report surveys (multiple per day possible, includes 'hour': 0..23).
+   - Keys: 'uid', 'day', 'hour'.
+   - Mood & Affect (binary 0.0/1.0):
+     'ALERT', 'HAPPY', 'NEUTRAL', 'RESTED/RELAXED', 'SAD', 'TENSE/ANXIOUS', 'TIRED'
+   - Context & Location (binary 0.0/1.0):
+     'ENTERTAINMENT', 'GYM', 'HOME', 'HOME_OFFICE', 'OTHER', 'OUTDOORS', 'TRANSIT', 'WORK/SCHOOL'
+
+4. EXTERNAL CONTEXT: Weather (Helper: get_historical_weather(start_date, end_date, hourly=False))
+   - Daily metrics: 'temperature_2m_max', 'temperature_2m_min', 'precipitation_sum', 'snowfall_sum', 'weather_code', 'wind_speed_10m_max'
+   - Hourly metrics: 'temperature_2m', 'precipitation', 'snowfall', 'weather_code', 'wind_speed_10m'
+
+STRICT RULES:
+- Use ONLY exact column names listed above (note: LifeSnaps uses 'steps', 'distance', and 'sleep_duration' in milliseconds).
+- Always pass minimal 'fields=[...]' lists matching the query intent.
+- Note: Raw GPS coordinates are NOT available in this dataset; location/context is self-reported via SEMA columns in ema_data."""
 
 
 _planner_system_prompt = (
@@ -99,10 +146,10 @@ TASK:
 2. Populate 'retrieval_functions' with the exact helper function names and their keyword arguments inside 'params' (including minimal 'fields' lists when supported).
 3. Set 'query_type':
     - Set to 'lookup' when the query is mainly related to data lookup and no further calculations are needed (e.g. "How many steps did user take on 2018-12-24")
-    - Set to 'aggregate' when data aggregation calculations are needed like sums, counts, averages, min/max over a period (e.g. "How many steps did user take in November 2018?")
+    - Set to 'aggregate' when data aggregation calculations are needed like sums, counts, averages, min/max over a period (e.g. "How many steps did user take in November 2018?, "Did user sleep enough?"")
     - Set to 'diagnostic' when the query implies exploratory or causal "why" queries, anomalies, multi-source correlation (e.g. "User was often tired during June 2018, why?")
 4. Set 'triangulation_instructions':
-   - Set to 'null' for simple factual lookups (e.g., retrieving a single day's steps, sleep, or survey score) where the raw fetched records directly answer the question.
+   - Set to null for simple factual lookups (e.g., retrieving a single day's steps, sleep, or survey score) where the raw fetched records directly answer the question.
    - Populate with concise Python calculation instructions ONLY when the query requires averages, totals, percentages, anomaly detection, or cross-dataset correlations.
 
 EXAMPLE OUTPUT:
@@ -132,26 +179,31 @@ EXAMPLE OUTPUT:
 }"""
 )
 
-_coding_agent_prompt = """You are a deterministic Python data analysis agent. Call `execute_python_code(code=...)` with a script fulfilling `Triangulation Instructions`.
+_coding_agent_prompt = """You are a deterministic Python data analysis agent. Call 'execute_python_code(code=...)' with a script fulfilling 'Triangulation Instructions'.
 
 ### INPUT & SCHEMA
-- Load `/workspace/input_data.json`: a list of `{"source": "<name>", "records": [...]}` blocks (no other top-level keys exist in each block).
-- Inspect actual DataFrame columns after loading; if a requested metric is missing or empty, record it in `"missing_fields"` and skip it gracefully.
-- NEVER hardcode mock data, write code comments, or use `try/except` blocks (let errors fail loudly).
+- Load '/workspace/input_data.json': a list of '{"source": "<name>", "records": [...]}' blocks (no other top-level keys exist in each block).
+- Inspect actual DataFrame columns after loading; if a requested metric is missing or empty, record it in '"missing_fields"' and skip it.
+- NEVER hardcode mock data, write code comments, or use 'try/except' blocks (let errors fail).
 
 ### PROCESSING & TRIANGULATION
-- Build `pandas.DataFrame`s and coerce numeric columns with `pd.to_numeric(..., errors="coerce")`.
-- **Unmerged Baselines First**: Before merging, compute `count`, `mean`, `min`, `max` (with dates/keys), and `std` for every numeric metric on its original DataFrame.
-- **Safe Merging & Filtering**: Normalize temporal keys, then merge using `how="left"` anchored on the densest source (never `how="inner"`). NEVER call `merged_df.dropna()` across mixed sources; drop `NaN`s pairwise per calculation (`df[[a, b]].dropna()`).
-- **Valid Correlations & Multi-Metric Anomalies**: Compute correlations only when paired valid rows >= 5 and both `std() > 0` (otherwise record `None` with a reason). Flag sample-relative anomalies (`mean ± std`) with dates for **every** analyzed numeric metric—not just the target symptom. When an event/survey column is sparse (< 5 rows), also summarize dense metrics over the 1–3 days immediately preceding each event date.
+- Build 'pandas.DataFrame's and coerce numeric columns with 'pd.to_numeric(..., errors="coerce")'.
+- **Unmerged Baselines First**: Before merging, compute 'count', 'mean', 'min', 'max' (with dates/keys), and 'std' for every numeric metric on its original DataFrame.
+- **Safe Merging & Filtering**: Normalize temporal keys, then merge using 'how="left"' anchored on the densest source (never 'how="inner"'). NEVER call 'merged_df.dropna()' across mixed sources; drop 'NaN's pairwise per calculation ('df[[a, b]].dropna()').
+- **Valid Correlations & Multi-Metric Anomalies**: Compute correlations only when paired valid rows >= 5 and both 'std() > 0' (otherwise record 'None' with a reason). Flag sample-relative anomalies ('mean ± std') with dates for **every** analyzed numeric metric—not just the target symptom. When an event/survey column is sparse (< 5 rows), also summarize dense metrics over the 1–3 days immediately preceding each event date.
+- - **Compact Output**: Round all floats to 3 decimal places ('round(val, 3)'). Format dates as 'YYYY-MM-DD' (strip '00:00:00').
+- **Lean Anomalies**: Do NOT repeat 'mean' or 'std' inside anomaly objects (they are already in 'baselines'). When a series has > 30 rows, use 'mean ± 1.5 * std' (or keep only the top 5 highest and 5 lowest outliers per metric) so anomalies stay concise.
 
 ### OUTPUT
-- Replace `NaN`/`inf` with `None` and end with a single `print(json.dumps(result_dict, default=str))`. No other prints.
-- After `execute_python_code` succeeds, reply strictly with: `COMPUTATION_COMPLETE`."""
+- Replace 'NaN'/'inf' with 'None' and end with a single 'print(json.dumps(result_dict, default=str))'. No other prints.
+- After 'execute_python_code' succeeds, reply strictly with: 'COMPUTATION_COMPLETE'."""
 
 
 _sensemaking_agent_prompt = """You are a sensemaking expert. Analyze the user's health and behavioral data to answer the user query concisely using exact numbers and dates.
-Set 'is_complete' to True ONLY if the current data and analysis are sufficient to answer the user query (or no further retrievable data could improve it).
+- **Verify the Premise First**: Check whether the data actually supports sustained symptoms across the requested period. If averages and distributions are healthy (e.g., sleep averaging 8.86h with only 1 short night, or low stress scores), state that clearly upfront before discussing isolated outlier days.
+Set 'is_complete' to True 
+    - If the current data and analysis are sufficient to answer the user query (
+    - If given the data dictionary no further retrievable data can help answer the question.
 Set 'is_complete' to False if critical data is missing or an analysis step failed and another retrieval/coding iteration could improve the answer. When False, explicitly state in 'sensemaking' WHAT additional data, date range, or calculation is needed next."""
 
 class RetrievalFunction(BaseModel):
@@ -161,9 +213,14 @@ class RetrievalFunction(BaseModel):
         description="Keyword arguments matching the function signature (e.g., uid, start_date, end_date, hourly, fields)",
     )
 
+class ChatTurn(BaseModel):
+    user: str = ""
+    assistant: str = ""
+
 class SensemakingDeps(BaseModel):
     uid: str = ""
-    user_query: str = Field(description="The user request")
+    user_query: str = Field(description="The user request", default="")
+    message_history: List[ChatTurn] = Field(default_factory=list)
     query_type: Literal["lookup", "aggregate", "diagnostic"] = Field(default="lookup", description="Execution mode")
     data_dictionary: str = Field(default="", repr=False)
     triangulation_instructions: Optional[str] = None
@@ -234,8 +291,6 @@ def run_docker_sandbox(code: str, data: list) -> str:
         return output.decode("utf-8")
 
 
-import pandas as pd
-
 
 def compress_collected_data(payload: list[dict]) -> str:
     sections = []
@@ -281,9 +336,10 @@ def load_agents():
 
     @planner_agent.system_prompt
     def inject_planner_context(ctx: RunContext[SensemakingDeps]) -> str:
-        
+        context = (f"Data dictionary: {ctx.deps.data_dictionary}\n"
+                    f"Chat History: {ctx.deps.message_history}\n" if ctx.deps.message_history else "")
         if ctx.deps.iteration == 0:
-            return f"Data dictionary: {ctx.deps.data_dictionary}"
+            return context
 
         data_summary = [
             {
@@ -294,13 +350,14 @@ def load_agents():
             for record in ctx.deps.collected_data
         ] 
 
-        return (
-            f"Iteration Number: {ctx.deps.iteration}\n"
-            f"Data Dictionary: {ctx.deps.data_dictionary}"
-            f"Previous Understanding: {ctx.deps.understanding}\n"
-            f"Data already collected: {data_summary}\n"
-            f"Fetch missing fields, a wider or narrower data range or different collections. Do not use repeat calls with same source and params."
-            )
+        context += (
+                    f"Iteration Number: {ctx.deps.iteration}\n"
+                    f"Previous Understanding: {ctx.deps.understanding}\n"
+                    f"Data already collected: {data_summary}\n"
+                    f"Fetch missing fields, a wider or narrower data range or different collections. Do not use repeat calls with same source and params."
+                    )
+        return context
+        
     
     
 
@@ -373,8 +430,9 @@ def load_agents():
     def inject_sensemaking_context(ctx:RunContext[SensemakingDeps]) -> str:
 
         context = (f"Target uid: {ctx.deps.uid}\n"
-                    f"User Query: {ctx.deps.user_query}"
-                    f"Data Dictionary: {ctx.deps.data_dictionary}")
+                   f"Chat History: {ctx.deps.message_history}\n"
+                    f"Current User Query: {ctx.deps.user_query}\n"
+                    f"Data Dictionary: {ctx.deps.data_dictionary}\n")
         
         match ctx.deps.query_type:
             case "lookup":
@@ -390,9 +448,9 @@ def load_agents():
                             for record in ctx.deps.collected_data
                             ]
                 context += (
-                    f"Triangulation Instructions: {ctx.deps.triangulation_instructions}"
-                    f"Collected Data Summary: {data_summary}"
-                    f"Computed Data: {ctx.deps.computed_data}"
+                    f"Triangulation Instructions: {ctx.deps.triangulation_instructions}\n"
+                    f"Collected Data Summary: {data_summary}\n"
+                    f"Computed Data: {ctx.deps.computed_data}\n"
                 )
 
             case "diagnostic":
@@ -405,9 +463,9 @@ def load_agents():
                             for record in ctx.deps.collected_data
                             ]
                 context += (
-                    f"Triangulation Instructions: {ctx.deps.triangulation_instructions}"
-                    f"Collected Data Summary: {data_summary}"
-                    f"Computed Data: {ctx.deps.computed_data}")
+                    f"Triangulation Instructions: {ctx.deps.triangulation_instructions}\n"
+                    f"Collected Data Summary: {data_summary}\n"
+                    f"Computed Data: {ctx.deps.computed_data}\n")
 
         return context
 
